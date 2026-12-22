@@ -1,3 +1,4 @@
+import { databaseProvider } from './database/neon-query-client.js';
 import { patientTiming, patientTimingError } from './services/patient-timing.js';
 import { handleVerifiedPatientRelease, generateVerifiedPatientTurn, usesVerifiedPatientRelease } from './services/verified-patient-release.js';
 import type { Express, Request, Response } from "express";
@@ -1561,6 +1562,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
             title: sessionTitle,
             description: `Session de formation automatique créée pour le suivi en temps réel des étudiants actifs le ${dateToUse}`,
             created_by: teacherEmail,
+            ...(databaseProvider() === 'neon' ? { scenario_ids: uniqueScenarioIds } : {}),
             status: 'active',
             start_date: startOfDay,
             end_date: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(), // 1 year
@@ -1594,7 +1596,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
 
         // 5. Assign scenarios to training session
-        if (uniqueScenarioIds.length > 0) {
+        if (databaseProvider() !== 'neon' && uniqueScenarioIds.length > 0) {
           const scenarioAssignments = uniqueScenarioIds.map(scenarioId => ({
             training_session_id: trainingSessionId,
             scenario_id: scenarioId
