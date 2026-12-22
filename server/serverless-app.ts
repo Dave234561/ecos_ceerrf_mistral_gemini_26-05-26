@@ -1,3 +1,4 @@
+import { databaseProvider } from './database/neon-query-client.js';
 import express, { type Express, type Request, Response, NextFunction } from "express";
 import { registerRoutes } from "./routes.js";
 import { addDiagnosticRoutes } from "./diagnostic-endpoint.js";
@@ -34,7 +35,7 @@ class ServerlessApplication {
   }
 
   private validateEnvironment(): { isValid: boolean; missing: string[] } {
-    const required = ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'FIREBASE_PROJECT_ID', 'FIREBASE_CLIENT_EMAIL', 'FIREBASE_PRIVATE_KEY'];
+    const required = [...(databaseProvider() === 'neon' ? ['NEON_DATABASE_URL'] : ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY']), 'FIREBASE_PROJECT_ID', 'FIREBASE_CLIENT_EMAIL', 'FIREBASE_PRIVATE_KEY'];
     const missing = required.filter(v => !process.env[v]);
     
     console.log('🔍 Environment Check:');

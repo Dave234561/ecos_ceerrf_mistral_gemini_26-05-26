@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { createNeonQueryClient, databaseProvider } from '../database/neon-query-client.js';
 import type { Teacher, AssignedTeacher } from '../../shared/types.js';
 import { withRetry, RetryPresets } from '../utils/retry.js';
 
@@ -62,45 +63,50 @@ export class UnifiedDatabaseService {
     try {
       console.log('🔧 Initializing Unified Database Service...');
 
-      let supabaseUrl = process.env.SUPABASE_URL;
-      const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
+      if (databaseProvider() === 'neon') {
+        this.supabase = createNeonQueryClient();
+      } else {
+        let supabaseUrl = process.env.SUPABASE_URL;
+        const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY;
 
-      if (!supabaseUrl || !supabaseKey) {
-        throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required');
-      }
-
-      // Convert PostgreSQL URL to HTTP URL if needed
-      if (supabaseUrl.startsWith('postgresql://')) {
-        const match = supabaseUrl.match(/db\.([^.]+)\.supabase\.co/);
-        if (match) {
-          const projectId = match[1];
-          supabaseUrl = `https://${projectId}.supabase.co`;
-          console.log('🔄 Converted to Supabase HTTP URL');
+        if (!supabaseUrl || !supabaseKey) {
+          throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required');
         }
+
+        // Convert PostgreSQL URL to HTTP URL if needed
+        if (supabaseUrl.startsWith('postgresql://')) {
+          const match = supabaseUrl.match(/db\.([^.]+)\.supabase\.co/);
+          if (match) {
+            const projectId = match[1];
+            supabaseUrl = `https://${projectId}.supabase.co`;
+            console.log('🔄 Converted to Supabase HTTP URL');
+          }
+        }
+
+        // Create Supabase client with optimized configuration for high load
+        this.supabase = createClient(supabaseUrl, supabaseKey, {
+          auth: {
+            persistSession: false, // Disable session persistence for better performance
+            autoRefreshToken: false, // Disable auto-refresh in server-side context
+          },
+          global: {
+            headers: {
+              'x-client-info': 'ecos-ceerrf-server'
+            },
+          },
+          db: {
+            schema: 'public',
+          },
+          // Realtime disabled for performance (not used in this service)
+          realtime: {
+            params: {
+              eventsPerSecond: 2,
+            },
+          },
+        });
+      
       }
 
-      // Create Supabase client with optimized configuration for high load
-      this.supabase = createClient(supabaseUrl, supabaseKey, {
-        auth: {
-          persistSession: false, // Disable session persistence for better performance
-          autoRefreshToken: false, // Disable auto-refresh in server-side context
-        },
-        global: {
-          headers: {
-            'x-client-info': 'ecos-ceerrf-server'
-          },
-        },
-        db: {
-          schema: 'public',
-        },
-        // Realtime disabled for performance (not used in this service)
-        realtime: {
-          params: {
-            eventsPerSecond: 2,
-          },
-        },
-      });
-      
       // Test connection with health check
       await this._performHealthCheck();
       
@@ -131,7 +137,7 @@ export class UnifiedDatabaseService {
         .select('id')
         .limit(1);
         
-      if (error && !error.message.includes('does not exist')) {
+      if (error && (databaseProvider() === 'neon' || !error.message.includes('does not exist'))) {
         throw error;
       }
       
@@ -140,7 +146,7 @@ export class UnifiedDatabaseService {
     } catch (error: any) {
       console.warn('⚠️ Health check warning:', error.message);
       // Don't throw for table existence issues
-      if (!error.message.includes('does not exist')) {
+      if (databaseProvider() === 'neon' || !error.message.includes('does not exist')) {
         throw error;
       }
     }
@@ -587,6 +593,7 @@ export class UnifiedDatabaseService {
       return data;
     } catch (error: any) {
       console.error('❌ Failed to store conversation exchange:', error);
+      if (databaseProvider() === 'neon') throw error;
       if (exchange.sessionId) {
         const timestamp = new Date().toISOString();
         this.addFallbackSessionMessage(exchange.sessionId, {
@@ -826,10 +833,11 @@ export class UnifiedDatabaseService {
           orConditions.push(`id.in.(${assignedSessionIds.join(',')})`);
         }
 
-        const { data: allSessionsData, error: sessionsError } = await client
-          .from('training_sessions')
-          .select('*')
-          .or(orConditions.join(','))
+        let sessionsQuery = client.from('training_sessions').select('*');
+        sessionsQuery = databaseProvider() === 'neon'
+          ? sessionsQuery.orCreatedOrAssigned(createdBy, assignedSessionIds)
+          : sessionsQuery.or(orConditions.join(','));
+        const { data: allSessionsData, error: sessionsError } = await sessionsQuery
           .order('created_at', { ascending: false });
 
         if (sessionsError) throw sessionsError;
@@ -1327,6 +1335,7 @@ export class UnifiedDatabaseService {
       return record;
     } catch (error: any) {
       console.error('❌ Failed to create ECOS session:', error.message);
+      if (databaseProvider() === 'neon') throw error;
       const fallbackRecord = {
         id: `fallback-session-${Date.now()}`,
         session_id: sessionData.sessionId,
@@ -1362,7 +1371,7 @@ export class UnifiedDatabaseService {
       if (error) {
         if (error.code === 'PGRST116') {
           // No rows found
-          return fallbackSession;
+          return databaseProvider() === 'neon' ? null : fallbackSession;
         }
         throw error;
       }
@@ -1375,6 +1384,7 @@ export class UnifiedDatabaseService {
       return record;
     } catch (error: any) {
       console.error('❌ Error getting session by string ID:', error.message);
+      if (databaseProvider() === 'neon') throw error;
       if (fallbackSession) {
         console.warn(`⚠️ Using fallback session for ${sessionId}`);
       }
@@ -1541,6 +1551,7 @@ export class UnifiedDatabaseService {
       // First get the session to get the database ID
       const session = await this.getSessionByStringId(messageData.sessionId);
       if (!session) {
+        if (databaseProvider() === 'neon') throw new Error('Session not found');
         console.warn(`⚠️ [storeSessionMessage] Session ${messageData.sessionId} not found in DB - storing in fallback only`);
         console.warn(`⚠️ [storeSessionMessage] This message will be LOST on server restart!`);
         this.addFallbackSessionMessage(messageData.sessionId, {
@@ -1594,6 +1605,7 @@ export class UnifiedDatabaseService {
       console.error(`❌ [storeSessionMessage] CRITICAL: Failed to store message in DB for session ${messageData.sessionId}`);
       console.error(`❌ [storeSessionMessage] Error: ${error.message}`);
       console.error(`❌ [storeSessionMessage] Stack: ${error.stack}`);
+      if (databaseProvider() === 'neon') throw error;
       console.warn(`⚠️ [storeSessionMessage] Storing in fallback memory - data will be LOST on restart`);
 
       this.addFallbackSessionMessage(messageData.sessionId, {
@@ -1636,6 +1648,7 @@ export class UnifiedDatabaseService {
 
       if (error) {
         console.error('❌ Error fetching session messages:', error);
+        if (databaseProvider() === 'neon') throw error;
         console.warn(`⚠️ Using ${fallbackMessages.length} fallback messages instead`);
         return fallbackMessages;
       }
@@ -1644,7 +1657,7 @@ export class UnifiedDatabaseService {
       console.log(`📚 Retrieved ${messages.length} messages from DB for session ${sessionId} (excluded 'system' role duplicates)`);
 
       // ✅ If DB is empty but we have fallback messages, use fallback
-      if (messages.length === 0 && fallbackMessages.length > 0) {
+      if (databaseProvider() !== 'neon' && messages.length === 0 && fallbackMessages.length > 0) {
         console.warn(`⚠️ DB returned 0 messages but found ${fallbackMessages.length} fallback messages - using fallback`);
         return fallbackMessages;
       }
@@ -1654,9 +1667,10 @@ export class UnifiedDatabaseService {
         this.fallbackSessionMessages.set(sessionId, messages);
       }
 
-      return messages.length > 0 ? messages : fallbackMessages;
+      return messages.length > 0 || databaseProvider() === 'neon' ? messages : fallbackMessages;
     } catch (error: any) {
       console.error('❌ Error fetching session messages:', error.message);
+      if (databaseProvider() === 'neon') throw error;
       return fallbackMessages;
     }
   }
@@ -1853,7 +1867,7 @@ export class UnifiedDatabaseService {
       if (error) {
         if (error.code === 'PGRST116') {
           // No evaluation found
-          return fallbackEvaluation;
+          return databaseProvider() === 'neon' ? null : fallbackEvaluation;
         }
         throw error;
       }
@@ -1866,6 +1880,7 @@ export class UnifiedDatabaseService {
       return record;
     } catch (error: any) {
       console.error('❌ Error getting evaluation:', error.message);
+      if (databaseProvider() === 'neon') throw error;
       if (fallbackEvaluation) {
         console.warn(`⚠️ Using fallback evaluation for session ${sessionId}`);
       }
@@ -1901,6 +1916,7 @@ export class UnifiedDatabaseService {
       return data;
     } catch (error: any) {
       console.error('❌ Error getting user by Firebase UID:', error.message);
+      if (databaseProvider() === 'neon') throw error;
       return null;
     }
   }
@@ -1929,6 +1945,7 @@ export class UnifiedDatabaseService {
       return data;
     } catch (error: any) {
       console.error('❌ Error getting user by email:', error.message);
+      if (databaseProvider() === 'neon') throw error;
       return null;
     }
   }
@@ -2021,6 +2038,7 @@ export class UnifiedDatabaseService {
       return data.role;
     } catch (error: any) {
       console.error('❌ Error getting user role:', error.message);
+      if (databaseProvider() === 'neon') throw error;
       // Default to student on error
       return 'student';
     }
