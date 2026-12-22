@@ -1,3 +1,5 @@
+import { Pool } from 'pg';
+let neonPool;
 // Enhanced scenarios API endpoint for Vercel deployment
 // Production-ready with comprehensive error handling and logging
 
@@ -28,6 +30,19 @@ export default async function handler(req, res) {
     try {
       console.log(`[${new Date().toISOString()}] Starting scenarios fetch request`);
       
+      if (process.env.DATABASE_PROVIDER === 'neon') {
+        const url = new URL(process.env.NEON_DATABASE_URL || '');
+        if (!['postgres:', 'postgresql:'].includes(url.protocol) || !url.hostname.endsWith('.neon.tech')) throw new Error('Invalid Neon configuration');
+        url.searchParams.delete('sslmode');
+        if (!neonPool) {
+          neonPool = new Pool({ connectionString: url.toString(), ssl: { rejectUnauthorized: true }, max: 2, connectionTimeoutMillis: 10000, idleTimeoutMillis: 10000, statement_timeout: 15000 });
+          neonPool.on('error', () => console.error('Neon pool error'));
+        }
+        const { rows } = await neonPool.query('SELECT id,title,description,patient_prompt,evaluation_criteria,image_url,voice_type,created_by,created_at,updated_at FROM public.scenarios ORDER BY created_at DESC LIMIT 100');
+        return res.status(200).json({ scenarios: rows, connected: true, source: 'scenarios-api-neon', count: rows.length, responseTime: Date.now() - startTime, timestamp: new Date().toISOString() });
+      }
+      if (process.env.DATABASE_PROVIDER && process.env.DATABASE_PROVIDER !== 'supabase') throw new Error('Invalid database provider');
+
       // Environment validation with detailed logging
       const supabaseUrl = process.env.SUPABASE_URL;
       const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -145,6 +160,10 @@ export default async function handler(req, res) {
       });
 
     } catch (error) {
+      if (process.env.DATABASE_PROVIDER === 'neon') {
+        console.error('Neon scenarios query failed');
+        return res.status(503).json({ scenarios: [], connected: false, error: 'Database unavailable', source: 'neon-query-error' });
+      }
       console.error('❌ Unexpected error in scenarios handler:', error);
       return res.status(200).json({
         scenarios: [],

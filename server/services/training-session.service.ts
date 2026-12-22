@@ -1,3 +1,4 @@
+import { databaseProvider } from '../database/neon-query-client.js';
 /**
  * TrainingSessionService
  *
@@ -120,6 +121,7 @@ class TrainingSessionService {
           title: params.title,
           description: params.description || '',
           created_by: params.createdBy,
+          ...(databaseProvider() === 'neon' ? { scenario_ids: params.scenarioIds } : {}),
           status: 'active',
           enrollment_token: enrollmentToken,
           token_expires_at: tokenExpiresAt.toISOString(),
@@ -197,7 +199,7 @@ class TrainingSessionService {
         scenario_id: scenarioId
       }));
 
-      const { error: scenariosError } = await client
+      const { error: scenariosError } = databaseProvider() === 'neon' ? { error: null } : await client
         .from('training_session_scenarios')
         .insert(scenarioAssignments);
 
@@ -314,10 +316,9 @@ class TrainingSessionService {
       // Get associated scenarios separately to avoid relation errors
       let scenarios = [];
       try {
-        const { data: scenarioLinks } = await client
-          .from('training_session_scenarios')
-          .select('scenario_id')
-          .eq('training_session_id', session.id);
+        const { data: scenarioLinks } = databaseProvider() === 'neon'
+          ? { data: (session.scenario_ids || []).map((scenario_id: number) => ({ scenario_id })) }
+          : await client.from('training_session_scenarios').select('scenario_id').eq('training_session_id', session.id);
 
         if (scenarioLinks && scenarioLinks.length > 0) {
           const scenarioIds = scenarioLinks.map((link: any) => link.scenario_id);
